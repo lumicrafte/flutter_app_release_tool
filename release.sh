@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Production builds for Flutter apps: bump the version, build the IPA and AAB, commit, upload.
+# Production builds for Flutter apps and native Xcode (iOS) apps: bump the version, build, commit, upload.
 # Run `release help` for usage. The help text lives in print_help below; keep it in sync with the code.
 
 set -euo pipefail
@@ -18,7 +18,8 @@ file_mode() {
 
 print_help() {
   cat <<'HELP'
-release: build and ship a Flutter app to TestFlight and Google Play
+release: build and ship an app to TestFlight and Google Play
+  Flutter apps (pubspec.yaml): iOS and Android.  Native Xcode apps (an .xcodeproj): iOS.
 
 USAGE
   release                          ask each question in turn
@@ -71,11 +72,14 @@ EXAMPLES
   release clean --dry-run              see what old builds would be removed
 
 FILES
-  pubspec.yaml                         the version lives here (X.Y.Z+N); the app name comes from it
+  pubspec.yaml                         Flutter: the version lives here (X.Y.Z+N); the app name comes from it
+  <App>.xcodeproj/project.pbxproj      Xcode: MARKETING_VERSION + CURRENT_PROJECT_VERSION, the same in every target
+  ci_scripts/ci_post_clone.sh          Xcode: run before the tests, as Xcode Cloud would
   android/app/build.gradle.kts         the Android package is read from applicationId
   release.config                       optional per-app overrides as KEY=value lines (read, not run):
                                        APP_NAME, ANDROID_PACKAGE, TAG_PREFIX, KEYSTORE_PROPERTIES,
-                                       FLAVOR, TARGET, DART_DEFINE_FROM_FILE, DART_DEFINES (KEY=VALUE KEY=VALUE)
+                                       FLAVOR, TARGET, DART_DEFINE_FROM_FILE, DART_DEFINES (KEY=VALUE KEY=VALUE),
+                                       XCODE_PROJECT, XCODE_SCHEME, IOS_TEST_DESTINATION, XCODE_AUTH=account
   ~/.config/release-tools/config       the signing file path, set once by `release signing`
   <install>/fastlane/.env              App Store Connect and Play credentials (see .env.example)
   build/releases/<version>/            the IPA and AAB of each release
@@ -284,7 +288,9 @@ doctor_run() {
       [ -x "$d/flutter" ] && { fl="$d/flutter"; break; }
     done
   fi
-  if [ -n "$fl" ]; then pass "  " flutter "$fl"; else fail "  " flutter "not installed or not on PATH"; fi
+  if [ -n "$fl" ]; then pass "  " flutter "$fl"; else skip "  " flutter "not found (only needed for Flutter apps)"; fi
+  if command -v xcodebuild >/dev/null && xcodebuild -version >/dev/null 2>&1; then pass "  " xcodebuild "$(xcodebuild -version 2>/dev/null | head -n 1)"
+  else fail "  " xcodebuild "Xcode is not installed or not selected (xcode-select -s /Applications/Xcode.app)"; fi
   if command -v fastlane >/dev/null; then pass "  " fastlane "$(command -v fastlane)"
   elif [ "$uploads_set" = 1 ]; then fail "  " fastlane "not installed, but upload settings are filled in: brew install fastlane"
   else skip "  " fastlane "not installed (only needed for uploads): brew install fastlane"; fi
@@ -368,8 +374,6 @@ case "${1:-}" in doctor) doctor_run && exit 0 || exit 1 ;; esac
 # The app is the git repo we are run from.
 ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || die "run this from inside an app repository"
 cd "$ROOT"
-PUBSPEC="pubspec.yaml"
-[ -f "$PUBSPEC" ] || die "no $PUBSPEC in $ROOT"
 
 # release.config holds plain KEY=value lines. It is read, never executed, so a repo cannot run code through it.
 config_value() {
@@ -378,22 +382,88 @@ config_value() {
     | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\\(.*\\)'\$/\\1/" -e "s|^~|$HOME|" -e "s|^\\\$HOME|$HOME|"
 }
 
+# A Flutter app has pubspec.yaml. A native app has one .xcodeproj at the top (or XCODE_PROJECT in release.config).
+XCODE_PROJECT="$(config_value XCODE_PROJECT)"
+if [ -f pubspec.yaml ]; then
+  KIND=flutter; VERSION_FILE="pubspec.yaml"
+else
+  if [ -z "$XCODE_PROJECT" ]; then
+    XCODE_PROJECT="$(ls -d ./*.xcodeproj 2>/dev/null | sed 's|^\./||' || true)"
+    [ "$(printf '%s\n' "$XCODE_PROJECT" | grep -c .)" -le 1 ] \
+      || die "several .xcodeproj here ($(echo $XCODE_PROJECT)); set XCODE_PROJECT in release.config"
+  fi
+  { [ -n "$XCODE_PROJECT" ] && [ -f "$XCODE_PROJECT/project.pbxproj" ]; } \
+    || die "no pubspec.yaml or .xcodeproj in $ROOT"
+  KIND=xcode; VERSION_FILE="$XCODE_PROJECT/project.pbxproj"
+fi
+
+# Every value of a build setting in project.pbxproj, one per line, quotes removed.
+xcode_setting() { sed -nE "s/^[[:space:]]*$1 = \"?([^\";]*)\"?;.*/\1/p" "$VERSION_FILE"; }
+
+# Reads a version file on stdin and prints X.Y.Z+N, or nothing when it cannot.
+# Xcode: every target must have the same MARKETING_VERSION and CURRENT_PROJECT_VERSION (an app extension
+# with another version is rejected by App Store Connect). X.Y is read as X.Y.0.
+version_of() {
+  if [ "$KIND" = flutter ]; then
+    sed -nE 's/^version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+\+[0-9]+)[[:space:]]*$/\1/p' | head -n 1
+  else
+    awk '
+      /\$\(/ { next }    # "$(MARKETING_VERSION)" in an extension follows the app; nothing to read
+      /^[ \t]*MARKETING_VERSION = / { v = $3; gsub(/[";]/, "", v); if (!(v in mv)) { mv[v] = 1; nm++ }; m = v }
+      /^[ \t]*CURRENT_PROJECT_VERSION = / { b = $3; gsub(/[";]/, "", b); if (!(b in bv)) { bv[b] = 1; nb++ }; n = b }
+      END {
+        if (nm != 1 || nb != 1) exit
+        if (m ~ /^[0-9]+\.[0-9]+$/) m = m ".0"
+        if (m ~ /^[0-9]+\.[0-9]+\.[0-9]+$/ && n ~ /^[0-9]+$/) print m "+" n
+      }'
+  fi
+}
+# Writes X.Y.Z+N into the version file. For Xcode, every target gets it.
+set_version() {
+  if [ "$KIND" = flutter ]; then
+    sed -E -i '' "s/^version:.*/version: $1/" "$VERSION_FILE"
+  else
+    # Lines that refer to another setting ("$(MARKETING_VERSION)") are left as they are.
+    sed -E -i '' -e "/\\\$\\(/!s/^([[:space:]]*MARKETING_VERSION = )[^;]*;/\1${1%%+*};/" \
+      -e "/\\\$\\(/!s/^([[:space:]]*CURRENT_PROJECT_VERSION = )[^;]*;/\1${1##*+};/" "$VERSION_FILE"
+  fi
+}
+
 # Read what the project already says; release.config only overrides.
 ENV_SIGNING="${KEYSTORE_PROPERTIES:-}"
 APP_NAME="$(config_value APP_NAME)"
 ANDROID_PACKAGE="$(config_value ANDROID_PACKAGE)"
 TAG_PREFIX="$(config_value TAG_PREFIX)"
 CONFIG_SIGNING="$(config_value KEYSTORE_PROPERTIES)"
-: "${APP_NAME:=$(sed -nE 's/^name:[[:space:]]*([A-Za-z0-9_]+).*/\1/p' "$PUBSPEC" | head -n 1)}"
-: "${ANDROID_PACKAGE:=$(sed -nE 's/.*applicationId[[:space:]]*=?[[:space:]]*"([^"]+)".*/\1/p' android/app/build.gradle.kts android/app/build.gradle 2>/dev/null | head -n 1 || true)}"
-: "${TAG_PREFIX:=${ANDROID_PACKAGE##*.}}"
+if [ "$KIND" = flutter ]; then
+  : "${APP_NAME:=$(sed -nE 's/^name:[[:space:]]*([A-Za-z0-9_]+).*/\1/p' "$VERSION_FILE" | head -n 1)}"
+  : "${ANDROID_PACKAGE:=$(sed -nE 's/.*applicationId[[:space:]]*=?[[:space:]]*"([^"]+)".*/\1/p' android/app/build.gradle.kts android/app/build.gradle 2>/dev/null | head -n 1 || true)}"
+  APP_ID="$ANDROID_PACKAGE"
+  APP_LABEL="$(sed -nE 's|.*<string name="app_name">([^<]+)</string>.*|\1|p' android/app/src/main/res/values/strings.xml 2>/dev/null | head -n 1 || true)"
+  KIND_LABEL="Flutter"
+else
+  : "${APP_NAME:=$(basename "$XCODE_PROJECT" .xcodeproj | tr '[:upper:]' '[:lower:]')}"
+  # The app's bundle id is the shortest one; extensions and test targets add a suffix to it.
+  APP_ID="$(xcode_setting PRODUCT_BUNDLE_IDENTIFIER | grep -v '\$' | awk '{ print length, $0 }' | sort -n | head -n 1 | cut -d' ' -f2- || true)"
+  XCODE_SCHEME="$(config_value XCODE_SCHEME)"
+  if [ -z "$XCODE_SCHEME" ]; then
+    schemes="$(ls "$XCODE_PROJECT/xcshareddata/xcschemes" 2>/dev/null | sed -n 's/\.xcscheme$//p' || true)"
+    XCODE_SCHEME="$(printf '%s\n' "$schemes" | grep -ix "$APP_NAME" | head -n 1 || true)"
+    [ -n "$XCODE_SCHEME" ] || [ "$(printf '%s\n' "$schemes" | grep -c .)" != 1 ] || XCODE_SCHEME="$schemes"
+    [ -n "$XCODE_SCHEME" ] || die "cannot tell which scheme builds the app; set XCODE_SCHEME in release.config (shared schemes: $(echo $schemes))"
+  fi
+  XCODE_TEAM="$(xcode_setting DEVELOPMENT_TEAM | grep -v '^$' | head -n 1 || true)"
+  APP_LABEL="$(xcode_setting INFOPLIST_KEY_CFBundleDisplayName | head -n 1 || true)"
+  : "${APP_LABEL:=$XCODE_SCHEME}"
+  KIND_LABEL="iOS (Xcode)"
+fi
+: "${TAG_PREFIX:=${APP_ID##*.}}"
 : "${TAG_PREFIX:=$APP_NAME}"
-[ -n "$APP_NAME" ] || die "cannot read the app name from $PUBSPEC (set APP_NAME in release.config)"
+[ -n "$APP_NAME" ] || die "cannot read the app name from $VERSION_FILE (set APP_NAME in release.config)"
 
-# Say which app this is before anything else: the name users see, then the package and branch.
-APP_LABEL="$(sed -nE 's|.*<string name="app_name">([^<]+)</string>.*|\1|p' android/app/src/main/res/values/strings.xml 2>/dev/null | head -n 1 || true)"
+# Say which app this is before anything else: the name users see, then its id, branch and kind.
 : "${APP_LABEL:=$APP_NAME}"
-printf '\033[1m%s\033[0m  \033[2m·  %s  ·  %s\033[0m\n' "$APP_LABEL" "${ANDROID_PACKAGE:-$APP_NAME}" "$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?')"
+printf '\033[1m%s\033[0m  \033[2m·  %s  ·  %s  ·  %s\033[0m\n' "$APP_LABEL" "${APP_ID:-$APP_NAME}" "$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?')" "$KIND_LABEL"
 
 # One signing key for every app. Order: environment, release.config, the remembered path.
 # Exported so each app's Gradle build reads the same file.
@@ -407,8 +477,13 @@ if ! command -v flutter >/dev/null; then
 fi
 
 # ---- current version --------------------------------------------------------
-CURRENT="$(sed -nE 's/^version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+\+[0-9]+)[[:space:]]*$/\1/p' "$PUBSPEC")"
-[ -n "$CURRENT" ] || die "no 'version: X.Y.Z+N' line in $PUBSPEC"
+CURRENT="$(version_of <"$VERSION_FILE")"
+if [ -z "$CURRENT" ]; then
+  [ "$KIND" = flutter ] && die "no 'version: X.Y.Z+N' line in $VERSION_FILE"
+  xcode_setting MARKETING_VERSION | grep -q . \
+    || die "$VERSION_FILE has no MARKETING_VERSION: set Version and Build in Xcode (target > General) instead of Info.plist"
+  die "$VERSION_FILE: every target needs the same MARKETING_VERSION (X.Y or X.Y.Z) and CURRENT_PROJECT_VERSION; found $(xcode_setting MARKETING_VERSION | sort -u | tr '\n' ' ')/ $(xcode_setting CURRENT_PROJECT_VERSION | sort -u | tr '\n' ' ')"
+fi
 
 NAME="${CURRENT%%+*}"
 BUILD="${CURRENT##*+}"
@@ -514,15 +589,15 @@ revert_release() {
     git tag -d "$tag" >/dev/null && echo "removed tag $tag"
   fi
   if [ "$mode" = "commit" ]; then
-    git reset --soft HEAD~1 && git checkout HEAD -- "$PUBSPEC"
+    git reset --soft HEAD~1 && git checkout HEAD -- "$VERSION_FILE"
     echo "removed the release commit"
   else
-    # Only the version line changes, so other edits to pubspec.yaml (a new dependency, say) are kept.
-    sed -E -i '' "s/^version:.*/version: $back_to/" "$PUBSPEC"
+    # Only the version lines change, so other edits to the file (a new dependency, say) are kept.
+    set_version "$back_to"
   fi
   rm -f "$GIT_DIR_ABS"/release-tools/uploaded-"$ver"-*
   rm -rf "${ROOT:?}/build/releases/$ver"
-  echo "removed build/releases/$ver; $PUBSPEC is back to $(sed -nE 's/^version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+\+[0-9]+).*/\1/p' "$PUBSPEC" | head -n 1)"
+  echo "removed build/releases/$ver; $VERSION_FILE is back to $(version_of <"$VERSION_FILE")"
 }
 
 if [ "${1:-}" = "undo" ]; then
@@ -537,8 +612,7 @@ if [ "${1:-}" = "undo" ]; then
     shift
   done
 
-  version_of() { sed -nE 's/^version:[[:space:]]*([0-9]+\.[0-9]+\.[0-9]+\+[0-9]+).*/\1/p' | head -n 1; }
-  head_version="$(git show "HEAD:$PUBSPEC" | version_of)"
+  head_version="$(git show "HEAD:$VERSION_FILE" | version_of)"
   tag="$TAG_PREFIX/v$CURRENT"
 
   if [ "$head_version" != "$CURRENT" ]; then
@@ -549,7 +623,7 @@ if [ "${1:-}" = "undo" ]; then
     [ -z "$(git branch -r --contains HEAD 2>/dev/null)" ] \
       || die "the release commit is already pushed; undo it by hand"
     git rev-parse -q --verify HEAD~1 >/dev/null || die "the release commit has no parent"
-    mode="commit"; back_to="$(git show "HEAD~1:$PUBSPEC" | version_of)"
+    mode="commit"; back_to="$(git show "HEAD~1:$VERSION_FILE" | version_of)"
   fi
 
   if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
@@ -570,7 +644,7 @@ if [ "${1:-}" = "undo" ]; then
 
   echo "Undo release $CURRENT, back to $back_to:"
   [ "$mode" = "commit" ] && echo "  - remove the commit \"release: $APP_NAME $CURRENT\""
-  [ "$mode" = "worktree" ] && echo "  - restore $PUBSPEC (the bump was never committed)"
+  [ "$mode" = "worktree" ] && echo "  - restore $VERSION_FILE (the bump was never committed)"
   [ -z "$tag" ] || echo "  - delete the tag $tag"
   echo "  - delete build/releases/$CURRENT"
   if [ "$ASSUME_YES" = 0 ]; then
@@ -743,6 +817,7 @@ EOF2
 }
 
 if [ "${1:-}" = "setup" ]; then
+  [ "$KIND" = flutter ] || die "release setup is for Flutter apps (flavors, targets, defines)"
   [ -t 0 ] || die "release setup asks questions and needs a terminal"
   build_setup
   exit 0
@@ -769,6 +844,34 @@ show_build() {
     out="$out $o"
   done
   echo "$out"
+}
+
+# ---- Xcode builds --------------------------------------------------------------
+# The simulator for the tests: IOS_TEST_DESTINATION in release.config, else an iPhone on the newest runtime.
+xcode_test_destination() {
+  local d; d="$(config_value IOS_TEST_DESTINATION)"
+  if [ -n "$d" ]; then echo "$d"; return 0; fi
+  d="$(xcrun simctl list devices available 2>/dev/null | awk '
+      /^-- / { ios = ($0 ~ /^-- iOS /); found = 0; next }
+      ios && !found && /^[ \t]+iPhone/ { if (match($0, /\([0-9A-F-]{36}\)/)) { latest = substr($0, RSTART + 1, RLENGTH - 2); found = 1 } }
+      END { print latest }' || true)"
+  [ -n "$d" ] && echo "id=$d"
+  return 0
+}
+# Project or workspace arguments for xcodebuild: a workspace next to the project wins (CocoaPods).
+if [ "$KIND" = xcode ]; then
+  if [ -d "${XCODE_PROJECT%.xcodeproj}.xcworkspace" ]; then CONTAINER=(-workspace "${XCODE_PROJECT%.xcodeproj}.xcworkspace")
+  else CONTAINER=(-project "$XCODE_PROJECT"); fi
+fi
+# The App Store Connect key from fastlane/.env also signs the build, so Xcode needs no logged-in account.
+# Set XCODE_AUTH=account in release.config to use the Xcode account instead. Values are never printed.
+xcode_auth_args() {
+  [ "$(config_value XCODE_AUTH)" != "account" ] || return 0
+  local env="$TOOLS_DIR/fastlane/.env" id issuer key
+  id="$(value_in "$env" ASC_KEY_ID)"; issuer="$(value_in "$env" ASC_ISSUER_ID)"; key="$(value_in "$env" ASC_KEY_PATH)"
+  key="${key/#\~/$HOME}"
+  [ -n "$id" ] && [ -n "$issuer" ] && [ -f "$key" ] || return 0
+  printf '%s\n' -authenticationKeyPath "$key" -authenticationKeyID "$id" -authenticationKeyIssuerID "$issuer"
 }
 
 # ---- args -------------------------------------------------------------------
@@ -819,6 +922,9 @@ if [ -z "$MODE" ]; then
   if [ "$MODE" = "current" ] || [ "$MODE" = "upload" ]; then COMMIT=0; TAG=0; SET_COMMIT=1; SET_TAG=1; fi
   if [ "$MODE" = "upload" ]; then UPLOAD=1; SET_UPLOAD=1; fi
 
+  if [ "$KIND" = xcode ]; then
+    DO_IOS=1; SET_PLATFORM=1
+  fi
   if [ "$SET_PLATFORM" = 0 ]; then
     choose "Platforms" 0 "iOS and Android" "iOS only" "Android only"
     case "$CHOICE" in
@@ -827,9 +933,14 @@ if [ -z "$MODE" ]; then
       2) DO_ANDROID=1; SET_PLATFORM=1 ;;
     esac
   fi
-  if [ "$MODE" != "upload" ] && [ "$BUILD_SETUP" != 1 ]; then build_setup; fi
+  if [ "$KIND" = flutter ] && [ "$MODE" != "upload" ] && [ "$BUILD_SETUP" != 1 ] \
+     && [ -n "$(detect_flavors)$(detect_targets)$(detect_define_files)$(detect_define_keys)" ]; then
+    build_setup
+  fi
   if [ "$SET_UPLOAD" = 0 ]; then
-    choose "Upload to the stores after building?" 1 "Yes (TestFlight / Play $(grep -s '^PLAY_TRACK=' "$TOOLS_DIR/fastlane/.env" | cut -d= -f2- | grep . || echo internal))" "No, build only"
+    if [ "$KIND" = xcode ]; then where="TestFlight"
+    else where="TestFlight / Play $(grep -s '^PLAY_TRACK=' "$TOOLS_DIR/fastlane/.env" | cut -d= -f2- | grep . || echo internal)"; fi
+    choose "Upload to the stores after building?" 1 "Yes ($where)" "No, build only"
     [ "$CHOICE" = 0 ] && UPLOAD=1
   fi
   if [ "$SET_COMMIT" = 0 ]; then
@@ -853,6 +964,10 @@ if [ -z "$MODE" ]; then
   echo
 fi
 
+if [ "$KIND" = xcode ]; then
+  [ "$DO_ANDROID" = 0 ] || die "--android: this is an Xcode app, there is no Android build"
+  DO_IOS=1
+fi
 if [ "$DO_IOS" = 0 ] && [ "$DO_ANDROID" = 0 ]; then DO_IOS=1; DO_ANDROID=1; fi
 if [ "$MODE" = "current" ] || [ "$MODE" = "upload" ]; then COMMIT=0; TAG=0; fi
 [ "$MODE" != "upload" ] || UPLOAD=1
@@ -872,8 +987,8 @@ BRANCH="$(git rev-parse --abbrev-ref HEAD)"
 
 # Uploading builds nothing and commits nothing, so the state of the tree does not matter for it.
 if [ "$MODE" != "upload" ]; then
-  git diff --quiet -- "$PUBSPEC" && git diff --cached --quiet -- "$PUBSPEC" \
-    || die "$PUBSPEC has uncommitted changes"
+  git diff --quiet -- "$VERSION_FILE" && git diff --cached --quiet -- "$VERSION_FILE" \
+    || die "$VERSION_FILE has uncommitted changes"
   if [ "$DIRTY_OK" = 0 ] && [ -n "$(git status --porcelain -- . ':!release.config')" ]; then
     die "working tree is not clean (commit or stash, or pass --allow-dirty)"
   fi
@@ -881,9 +996,18 @@ fi
 if [ "$TAG" = 1 ] && git rev-parse -q --verify "refs/tags/$TAG_NAME" >/dev/null; then
   die "tag $TAG_NAME already exists"
 fi
-[ "$MODE" = "upload" ] || command -v flutter >/dev/null || die "flutter not on PATH"
-BUILD_OPTS=()
 if [ "$MODE" != "upload" ]; then
+  if [ "$KIND" = flutter ]; then command -v flutter >/dev/null || die "flutter not on PATH"
+  else command -v xcodebuild >/dev/null || die "xcodebuild not found: install Xcode"; fi
+fi
+if [ "$MODE" != "upload" ] && ! git check-ignore -q build/releases/x 2>/dev/null; then
+  echo "warning: build/ is not in .gitignore, so the builds will show up as untracked files" >&2
+fi
+if [ "$TAG" = 1 ] && [ -d ci_scripts ]; then
+  echo "warning: this repo has ci_scripts/, so Xcode Cloud may also build when the tag $TAG_NAME is pushed" >&2
+fi
+BUILD_OPTS=()
+if [ "$KIND" = flutter ] && [ "$MODE" != "upload" ]; then
   FLAVORS_FOUND="$(detect_flavors)"
   if [ -n "$FLAVORS_FOUND" ]; then
     [ -n "$FLAVOR" ] || die "this app has flavors ($(echo $FLAVORS_FOUND | tr ' ' ',')): pass --flavor=NAME or run: release setup"
@@ -974,8 +1098,14 @@ PLATFORMS=""
 [ "$DO_ANDROID" = 1 ] && PLATFORMS="$PLATFORMS android"
 echo "platforms:$PLATFORMS | upload: $UPLOAD | commit: $COMMIT | tag: $TAG | artifacts: $OUT_DIR"
 if [ "$MODE" != "upload" ]; then
-  if [ "$DO_IOS" = 1 ]; then echo "  $(show_build ipa)"; fi
-  if [ "$DO_ANDROID" = 1 ]; then echo "  $(show_build appbundle)"; fi
+  if [ "$KIND" = xcode ]; then
+    [ ! -f ci_scripts/ci_post_clone.sh ] || echo "  checks: ci_scripts/ci_post_clone.sh"
+    echo "  tests:  xcodebuild test -scheme $XCODE_SCHEME -destination '$(xcode_test_destination)'"
+    echo "  build:  xcodebuild archive -scheme $XCODE_SCHEME -configuration Release, then export for App Store Connect"
+  else
+    if [ "$DO_IOS" = 1 ]; then echo "  $(show_build ipa)"; fi
+    if [ "$DO_ANDROID" = 1 ]; then echo "  $(show_build appbundle)"; fi
+  fi
 fi
 
 if [ "$DRY" = 1 ]; then
@@ -987,20 +1117,35 @@ fi
 
 if [ "$MODE" != "upload" ]; then
   # ---- quality gate -----------------------------------------------------------
-  step "flutter analyze"
-  flutter analyze
-  step "flutter test"
-  flutter test
+  if [ "$KIND" = flutter ]; then
+    step "flutter analyze"
+    flutter analyze
+    step "flutter test"
+    flutter test
+  else
+    # Xcode Cloud's checks run here too. CI_TAG is set because this build is for the App Store.
+    if [ -f ci_scripts/ci_post_clone.sh ]; then
+      step "ci_scripts/ci_post_clone.sh"
+      # Like Xcode Cloud: from inside ci_scripts/, with the script's own interpreter when it is executable.
+      ( cd ci_scripts
+        export CI_PRIMARY_REPOSITORY_PATH="$ROOT" CI_WORKSPACE="$ROOT" CI_TAG="$TAG_NAME"
+        if [ -x ci_post_clone.sh ]; then ./ci_post_clone.sh; else sh ci_post_clone.sh; fi )
+    fi
+    DEST="$(xcode_test_destination)"
+    [ -n "$DEST" ] || die "no iPhone simulator found; set IOS_TEST_DESTINATION in release.config"
+    step "xcodebuild test ($XCODE_SCHEME on $DEST)"
+    xcodebuild test "${CONTAINER[@]}" -scheme "$XCODE_SCHEME" -destination "$DEST" -skipMacroValidation -quiet
+  fi
 
   # ---- bump (restored if anything below fails before the commit) --------------
   BACKUP="$(mktemp)"
-  cp "$PUBSPEC" "$BACKUP"
+  cp "$VERSION_FILE" "$BACKUP"
   COMMITTED=0
   cleanup() {
     status=$?
     if [ "$status" -ne 0 ] && [ "$COMMITTED" = 0 ]; then
-      cp "$BACKUP" "$PUBSPEC"
-      echo "build failed, $PUBSPEC restored to $CURRENT" >&2
+      cp "$BACKUP" "$VERSION_FILE"
+      echo "build failed, $VERSION_FILE restored to $CURRENT" >&2
     fi
     rm -f "$BACKUP"
   }
@@ -1008,23 +1153,57 @@ if [ "$MODE" != "upload" ]; then
 
   if [ "$MODE" != "current" ]; then
     step "Set version $NEXT"
-    sed -E -i '' "s/^version:.*/version: $NEXT/" "$PUBSPEC"
+    set_version "$NEXT"
   fi
-  flutter pub get >/dev/null
+  [ "$KIND" != flutter ] || flutter pub get >/dev/null
 
   mkdir -p "$OUT_DIR"
 
   # Remember how this version was built, so the other platform later gets the same options.
+  if [ "$KIND" = flutter ]; then
   OPTS_FILE="$OUT_DIR/build-options.txt"
   OPTS_NOW="$(show_build x | sed -e 's/^flutter build x --release//' -e 's/^ //')"
   if [ -f "$OPTS_FILE" ] && [ "$(cat "$OPTS_FILE")" != "$OPTS_NOW" ]; then
     echo "warning: $CURRENT was built before with different options: ${OPTS_FILE##*/} says '$(cat "$OPTS_FILE")', now '$OPTS_NOW'" >&2
   fi
   printf '%s\n' "$OPTS_NOW" >"$OPTS_FILE"
+  fi
 
   # ---- build ------------------------------------------------------------------
 
-  if [ "$DO_IOS" = 1 ]; then
+  if [ "$KIND" = xcode ]; then
+    step "Build iOS (archive)"
+    ARCHIVE="$ROOT/$OUT_DIR/$XCODE_SCHEME.xcarchive"
+    rm -rf "$ARCHIVE"
+    # One read of the key settings, so an array keeps paths with spaces whole.
+    AUTH=(); while IFS= read -r line; do [ -z "$line" ] || AUTH+=("$line"); done <<EOF4
+$(xcode_auth_args)
+EOF4
+    xcodebuild archive "${CONTAINER[@]}" -scheme "$XCODE_SCHEME" -configuration Release \
+      -destination generic/platform=iOS -archivePath "$ARCHIVE" -skipMacroValidation \
+      -allowProvisioningUpdates ${AUTH[@]+"${AUTH[@]}"} -quiet
+    step "Export iOS (ipa)"
+    # manageAppVersionAndBuildNumber=false: the version in the project is the one that ships, unchanged.
+    cat >"$OUT_DIR/ExportOptions.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>method</key><string>app-store-connect</string>
+  <key>destination</key><string>export</string>
+  <key>signingStyle</key><string>automatic</string>
+  $([ -z "$XCODE_TEAM" ] || echo "<key>teamID</key><string>$XCODE_TEAM</string>")
+  <key>uploadSymbols</key><true/>
+  <key>manageAppVersionAndBuildNumber</key><false/>
+</dict>
+</plist>
+PLIST
+    xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportPath "$ROOT/$OUT_DIR" \
+      -exportOptionsPlist "$OUT_DIR/ExportOptions.plist" -allowProvisioningUpdates ${AUTH[@]+"${AUTH[@]}"}
+    IPA="$(ls -t "$OUT_DIR"/*.ipa 2>/dev/null | head -n 1 || true)"
+    [ -n "$IPA" ] || die "no .ipa exported to $OUT_DIR"
+    IPA="$ROOT/$IPA"
+  elif [ "$DO_IOS" = 1 ]; then
     step "Build iOS (ipa)"
     flutter build ipa --release ${BUILD_OPTS[@]+"${BUILD_OPTS[@]}"}
     IPA="$(ls -t build/ios/ipa/*.ipa 2>/dev/null | head -n 1 || true)"
@@ -1051,8 +1230,8 @@ fi
 # ---- commit + tag -----------------------------------------------------------
 if [ "$COMMIT" = 1 ]; then
   step "Commit $NEXT"
-  git add "$PUBSPEC"
-  git commit -m "release: $APP_NAME $NEXT" -- "$PUBSPEC"
+  git add "$VERSION_FILE"
+  git commit -m "release: $APP_NAME $NEXT" -- "$VERSION_FILE"
   RELEASE_COMMIT="$(git rev-parse HEAD)"
   if [ "$TAG" = 1 ]; then
     git tag "$TAG_NAME"

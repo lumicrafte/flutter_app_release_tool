@@ -92,6 +92,26 @@ DART_DEFINES=ADS_ENABLED=true BACKGROUND_SPLIT=false
   same version with different options prints a warning.
 - `release.config` does not count as an uncommitted change. Commit it to share the setup, or leave it local.
 
+## Native iOS apps (Xcode)
+
+A repo with no `pubspec.yaml` and one `.xcodeproj` at the top is released as a native iOS app. Everything else
+(the questions, bumps, commit and tag, upload, re-upload, undo, clean) works the same.
+
+- **Version:** `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` in `project.pbxproj`. Every target (app,
+  widgets, tests) must have the same values, and every target gets the new one, because App Store Connect
+  rejects an extension whose version differs from the app. `1.0` is read as `1.0.0` and written as `1.0.1`.
+- **Checks:** `ci_scripts/ci_post_clone.sh` runs first if it exists (with `CI_TAG` set, as for an App Store
+  build), then `xcodebuild test` on an iPhone simulator with the newest iOS runtime.
+- **Build:** `xcodebuild archive`, then an export for App Store Connect into `build/releases/<version>/`. The
+  version in the project ships as is (`manageAppVersionAndBuildNumber` is off).
+- **Signing:** automatic, signed with the App Store Connect API key from `fastlane/.env`, so Xcode needs no
+  signed-in account. For automatic distribution signing, the key needs the Admin role. To use the account
+  signed in to Xcode instead, put `XCODE_AUTH=account` in `release.config`.
+- **Xcode Cloud:** if the repo has `ci_scripts/`, tagging prints a warning. A pushed tag may start an Xcode
+  Cloud build that uploads the same build number.
+- **`release.config` keys:** `XCODE_PROJECT` and `XCODE_SCHEME` (when the tool cannot tell), and
+  `IOS_TEST_DESTINATION` (for example `platform=iOS Simulator,name=iPhone 15,OS=17.2`).
+
 ## Clean up old builds
 
 Every release leaves its IPA and AAB in `build/releases/<version>/`, about 130 MB each. Remove the old ones:
