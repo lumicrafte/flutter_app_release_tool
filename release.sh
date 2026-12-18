@@ -1129,7 +1129,8 @@ if [ "$MODE" != "upload" ]; then
       # Like Xcode Cloud: from inside ci_scripts/, with the script's own interpreter when it is executable.
       ( cd ci_scripts
         export CI_PRIMARY_REPOSITORY_PATH="$ROOT" CI_WORKSPACE="$ROOT" CI_TAG="$TAG_NAME"
-        if [ -x ci_post_clone.sh ]; then ./ci_post_clone.sh; else sh ci_post_clone.sh; fi )
+        if [ -x ci_post_clone.sh ]; then ./ci_post_clone.sh; else sh ci_post_clone.sh; fi ) \
+        || die "ci_scripts/ci_post_clone.sh failed (see above); nothing was built or changed"
     fi
     DEST="$(xcode_test_destination)"
     [ -n "$DEST" ] || die "no iPhone simulator found; set IOS_TEST_DESTINATION in release.config"
