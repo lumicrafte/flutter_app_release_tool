@@ -107,6 +107,8 @@ A repo with no `pubspec.yaml` and one `.xcodeproj` at the top is released as a n
 - **Signing:** automatic, signed with the App Store Connect API key from `fastlane/.env`, so Xcode needs no
   signed-in account. For automatic distribution signing, the key needs the Admin role. To use the account
   signed in to Xcode instead, put `XCODE_AUTH=account` in `release.config`.
+- **Flutter iOS apps** sign the same way: with the API key set, the tool runs `flutter build xcarchive` and exports
+  with `xcodebuild`, so no Xcode account is needed. Without the key it falls back to `flutter build ipa`.
 - **Xcode Cloud:** if the repo has `ci_scripts/`, tagging prints a warning. A pushed tag may start an Xcode
   Cloud build that uploads the same build number.
 - **`release.config` keys:** `XCODE_PROJECT` and `XCODE_SCHEME` (when the tool cannot tell), and

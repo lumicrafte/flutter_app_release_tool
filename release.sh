@@ -875,6 +875,28 @@ xcode_auth_args() {
   printf '%s\n' -authenticationKeyPath "$key" -authenticationKeyID "$id" -authenticationKeyIssuerID "$issuer"
 }
 
+# Exports an archive to $OUT_DIR/*.ipa. Uses AUTH (the API key) when set, else the Xcode account.
+export_ipa() {
+  local archive="$1" team="$2"
+  # manageAppVersionAndBuildNumber=false: the version in the project is the one that ships, unchanged.
+  cat >"$OUT_DIR/ExportOptions.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>method</key><string>app-store-connect</string>
+  <key>destination</key><string>export</string>
+  <key>signingStyle</key><string>automatic</string>
+  $([ -z "$team" ] || echo "<key>teamID</key><string>$team</string>")
+  <key>uploadSymbols</key><true/>
+  <key>manageAppVersionAndBuildNumber</key><false/>
+</dict>
+</plist>
+PLIST
+  xcodebuild -exportArchive -archivePath "$archive" -exportPath "$ROOT/$OUT_DIR" \
+    -exportOptionsPlist "$OUT_DIR/ExportOptions.plist" -allowProvisioningUpdates ${AUTH[@]+"${AUTH[@]}"}
+}
+
 # ---- args -------------------------------------------------------------------
 MODE=""
 DO_IOS=0; DO_ANDROID=0
@@ -1192,33 +1214,32 @@ EOF4
       -destination generic/platform=iOS -archivePath "$ARCHIVE" -skipMacroValidation \
       -allowProvisioningUpdates ${AUTH[@]+"${AUTH[@]}"} -quiet
     step "Export iOS (ipa)"
-    # manageAppVersionAndBuildNumber=false: the version in the project is the one that ships, unchanged.
-    cat >"$OUT_DIR/ExportOptions.plist" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>method</key><string>app-store-connect</string>
-  <key>destination</key><string>export</string>
-  <key>signingStyle</key><string>automatic</string>
-  $([ -z "$XCODE_TEAM" ] || echo "<key>teamID</key><string>$XCODE_TEAM</string>")
-  <key>uploadSymbols</key><true/>
-  <key>manageAppVersionAndBuildNumber</key><false/>
-</dict>
-</plist>
-PLIST
-    xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportPath "$ROOT/$OUT_DIR" \
-      -exportOptionsPlist "$OUT_DIR/ExportOptions.plist" -allowProvisioningUpdates ${AUTH[@]+"${AUTH[@]}"}
+    export_ipa "$ARCHIVE" "$XCODE_TEAM"
     IPA="$(ls -t "$OUT_DIR"/*.ipa 2>/dev/null | head -n 1 || true)"
     [ -n "$IPA" ] || die "no .ipa exported to $OUT_DIR"
     IPA="$ROOT/$IPA"
   elif [ "$DO_IOS" = 1 ]; then
     step "Build iOS (ipa)"
-    flutter build ipa --release ${BUILD_OPTS[@]+"${BUILD_OPTS[@]}"}
-    IPA="$(ls -t build/ios/ipa/*.ipa 2>/dev/null | head -n 1 || true)"
-    [ -n "$IPA" ] || die "no .ipa produced in build/ios/ipa"
-    cp "$IPA" "$OUT_DIR/"
-    IPA="$ROOT/$OUT_DIR/$(basename "$IPA")"
+    AUTH=(); while IFS= read -r line; do [ -z "$line" ] || AUTH+=("$line"); done <<EOF4
+$(xcode_auth_args)
+EOF4
+    if [ "${#AUTH[@]}" -gt 0 ]; then
+      # flutter build ipa exports with the Xcode account only; with the API key, archive and export separately.
+      flutter build xcarchive --release ${BUILD_OPTS[@]+"${BUILD_OPTS[@]}"}
+      ARCHIVE="$(ls -dt build/ios/archive/*.xcarchive 2>/dev/null | head -n 1 || true)"
+      [ -n "$ARCHIVE" ] || die "no .xcarchive produced in build/ios/archive"
+      step "Export iOS (ipa)"
+      export_ipa "$ROOT/$ARCHIVE" "$(sed -nE 's/.*DEVELOPMENT_TEAM = ([A-Z0-9]+);.*/\1/p' ios/Runner.xcodeproj/project.pbxproj | head -n 1)"
+      IPA="$(ls -t "$OUT_DIR"/*.ipa 2>/dev/null | head -n 1 || true)"
+      [ -n "$IPA" ] || die "no .ipa exported to $OUT_DIR"
+    else
+      flutter build ipa --release ${BUILD_OPTS[@]+"${BUILD_OPTS[@]}"}
+      IPA="$(ls -t build/ios/ipa/*.ipa 2>/dev/null | head -n 1 || true)"
+      [ -n "$IPA" ] || die "no .ipa produced in build/ios/ipa"
+      cp "$IPA" "$OUT_DIR/"
+      IPA="$OUT_DIR/$(basename "$IPA")"
+    fi
+    IPA="$ROOT/$IPA"
   fi
 
   if [ "$DO_ANDROID" = 1 ]; then
