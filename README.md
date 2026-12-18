@@ -100,7 +100,7 @@ A repo with no `pubspec.yaml` and one `.xcodeproj` at the top is released as a n
 - **Version:** `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` in `project.pbxproj`. Every target (app,
   widgets, tests) must have the same values, and every target gets the new one, because App Store Connect
   rejects an extension whose version differs from the app. `1.0` is read as `1.0.0` and written as `1.0.1`.
-- **Checks:** `ci_scripts/ci_post_clone.sh` runs first if it exists (with `CI_TAG` set, as for an App Store
+- **Checks:** (`--skip-tests` skips the simulator tests but keeps the CI script) `ci_scripts/ci_post_clone.sh` runs first if it exists (with `CI_TAG` set, as for an App Store
   build), then `xcodebuild test` on an iPhone simulator with the newest iOS runtime.
 - **Build:** `xcodebuild archive`, then an export for App Store Connect into `build/releases/<version>/`. The
   version in the project ships as is (`manageAppVersionAndBuildNumber` is off).

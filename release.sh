@@ -50,6 +50,7 @@ OPTIONS (builds and uploads)
   --target=FILE            entry point, like flutter's --target
   --define=KEY=VALUE       a compile-time value, like --dart-define (repeat for more)
   --define-from-file=FILE  like --dart-define-from-file
+  --skip-tests             do not run the tests (analyze, or the CI checks, still run)
   --reupload               upload again even if this version was marked as uploaded (it never showed up)
   --verbose                show fastlane's own output during uploads instead of the progress line
 
@@ -877,7 +878,7 @@ xcode_auth_args() {
 # ---- args -------------------------------------------------------------------
 MODE=""
 DO_IOS=0; DO_ANDROID=0
-REUPLOAD=0; UPLOAD=0; DRY=0; COMMIT=1; TAG=0; DIRTY_OK=0; ROLLBACK_ON_FAIL=0; VERBOSE=0
+SKIP_TESTS=0; REUPLOAD=0; UPLOAD=0; DRY=0; COMMIT=1; TAG=0; DIRTY_OK=0; ROLLBACK_ON_FAIL=0; VERBOSE=0
 SET_PLATFORM=0; SET_UPLOAD=0; SET_COMMIT=0; SET_TAG=0
 
 for arg in "$@"; do
@@ -893,6 +894,7 @@ for arg in "$@"; do
     --rollback-on-failure) ROLLBACK_ON_FAIL=1 ;;
     --verbose) VERBOSE=1 ;;
     --reupload) REUPLOAD=1 ;;
+    --skip-tests) SKIP_TESTS=1 ;;
     --flavor=*) FLAVOR="${arg#--flavor=}" ;;
     --target=*) TARGET="${arg#--target=}" ;;
     --define-from-file=*) DEFINE_FILE="${arg#--define-from-file=}" ;;
@@ -1100,9 +1102,11 @@ echo "platforms:$PLATFORMS | upload: $UPLOAD | commit: $COMMIT | tag: $TAG | art
 if [ "$MODE" != "upload" ]; then
   if [ "$KIND" = xcode ]; then
     [ ! -f ci_scripts/ci_post_clone.sh ] || echo "  checks: ci_scripts/ci_post_clone.sh"
-    echo "  tests:  xcodebuild test -scheme $XCODE_SCHEME -destination '$(xcode_test_destination)'"
+    if [ "$SKIP_TESTS" = 1 ]; then echo "  tests:  skipped"
+    else echo "  tests:  xcodebuild test -scheme $XCODE_SCHEME -destination '$(xcode_test_destination)'"; fi
     echo "  build:  xcodebuild archive -scheme $XCODE_SCHEME -configuration Release, then export for App Store Connect"
   else
+    [ "$SKIP_TESTS" = 0 ] || echo "  tests:  skipped"
     if [ "$DO_IOS" = 1 ]; then echo "  $(show_build ipa)"; fi
     if [ "$DO_ANDROID" = 1 ]; then echo "  $(show_build appbundle)"; fi
   fi
@@ -1120,8 +1124,10 @@ if [ "$MODE" != "upload" ]; then
   if [ "$KIND" = flutter ]; then
     step "flutter analyze"
     flutter analyze
-    step "flutter test"
-    flutter test
+    if [ "$SKIP_TESTS" = 1 ]; then echo "tests skipped (--skip-tests)"; else
+      step "flutter test"
+      flutter test
+    fi
   else
     # Xcode Cloud's checks run here too. CI_TAG is set because this build is for the App Store.
     if [ -f ci_scripts/ci_post_clone.sh ]; then
@@ -1132,10 +1138,12 @@ if [ "$MODE" != "upload" ]; then
         if [ -x ci_post_clone.sh ]; then ./ci_post_clone.sh; else sh ci_post_clone.sh; fi ) \
         || die "ci_scripts/ci_post_clone.sh failed (see above); nothing was built or changed"
     fi
-    DEST="$(xcode_test_destination)"
-    [ -n "$DEST" ] || die "no iPhone simulator found; set IOS_TEST_DESTINATION in release.config"
-    step "xcodebuild test ($XCODE_SCHEME on $DEST)"
-    xcodebuild test "${CONTAINER[@]}" -scheme "$XCODE_SCHEME" -destination "$DEST" -skipMacroValidation -quiet
+    if [ "$SKIP_TESTS" = 1 ]; then echo "tests skipped (--skip-tests)"; else
+      DEST="$(xcode_test_destination)"
+      [ -n "$DEST" ] || die "no iPhone simulator found; set IOS_TEST_DESTINATION in release.config"
+      step "xcodebuild test ($XCODE_SCHEME on $DEST)"
+      xcodebuild test "${CONTAINER[@]}" -scheme "$XCODE_SCHEME" -destination "$DEST" -skipMacroValidation -quiet
+    fi
   fi
 
   # ---- bump (restored if anything below fails before the commit) --------------
