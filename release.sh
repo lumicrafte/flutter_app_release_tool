@@ -84,7 +84,7 @@ FILES
   ~/.config/release-tools/config       the signing file path, set once by `release signing`
   <install>/fastlane/.env              App Store Connect and Play credentials (see .env.example)
   build/releases/<version>/            the IPA and AAB of each release
-  .git/release-tools/uploaded-*        records of what reached a store (kept out of build/ and of commits)
+  .git/release-tools/<app id>/uploaded-*  records of what reached a store (kept out of build/ and of commits)
 HELP
 }
 
@@ -568,13 +568,20 @@ choose() {
 # ---- upload markers ----------------------------------------------------------
 # A marker records that a platform of a version reached its store, so that build number is taken. It lives
 # in .git, which neither `flutter clean` nor `release clean` touches, and is never committed.
+# Kept per app (its package or bundle id), since one repo can hold several apps on different branches whose
+# versions overlap.
 GIT_DIR_ABS="$(git rev-parse --absolute-git-dir)"
-marker_path() { echo "$GIT_DIR_ABS/release-tools/uploaded-$1-$2"; }       # version, platform
+MARKER_DIR="$GIT_DIR_ABS/release-tools/${APP_ID:-$APP_NAME}"
+# Markers from before sat directly in release-tools/: they belong to the first app released here after that.
+for f in "$GIT_DIR_ABS"/release-tools/uploaded-*; do
+  [ -e "$f" ] && mkdir -p "$MARKER_DIR" && mv "$f" "$MARKER_DIR/"
+done
+marker_path() { echo "$MARKER_DIR/uploaded-$1-$2"; }                      # version, platform
 marker_date() { stat -f '%Sm' -t '%Y-%m-%d %H:%M' "$(marker_path "$1" "$2")" 2>/dev/null || echo "earlier"; }
-mark_uploaded() { mkdir -p "$GIT_DIR_ABS/release-tools" && : > "$(marker_path "$1" "$2")"; }
+mark_uploaded() { mkdir -p "$MARKER_DIR" && : > "$(marker_path "$1" "$2")"; }
 uploaded_platforms() {                                                     # version -> "ios android"
   local f out=""
-  for f in "$GIT_DIR_ABS/release-tools/uploaded-$1"-*; do
+  for f in "$MARKER_DIR/uploaded-$1"-*; do
     [ -e "$f" ] && out="$out ${f##*-}"
   done
   echo "${out# }"
@@ -596,7 +603,7 @@ revert_release() {
     # Only the version lines change, so other edits to the file (a new dependency, say) are kept.
     set_version "$back_to"
   fi
-  rm -f "$GIT_DIR_ABS"/release-tools/uploaded-"$ver"-*
+  rm -f "$MARKER_DIR"/uploaded-"$ver"-*
   rm -rf "${ROOT:?}/build/releases/$ver"
   echo "removed build/releases/$ver; $VERSION_FILE is back to $(version_of <"$VERSION_FILE")"
 }
